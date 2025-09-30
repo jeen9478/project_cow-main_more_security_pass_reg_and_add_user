@@ -13,6 +13,8 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+import re,  hashlib
+from werkzeug.security import generate_password_hash, check_password_hash
 
 FEVER_THRESHOLD = 41.0  # ใช้เกณฑ์เดียวกับ get_report_data()
 # ✅ ฟอนต์ภาษาไทย
@@ -56,6 +58,209 @@ def send_telegram_alert(temp, image_path=None):
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "cow_data.db")
+
+# ------------ Login throttle ------------
+FAILED_LOGINS = {}  # key -> {"count":int, "first":ts, "until":ts}
+THRESHOLD = 5        # พลาดเกิน 5 ครั้ง
+WINDOW_SEC = 600     # ภายใน 10 นาที
+LOCK_SEC = 300       # ล็อก 5 นาที
+
+def _throttle_key(username):
+    return f"{request.remote_addr}:{username}"
+
+def check_locked(username):
+    key = _throttle_key(username)
+    info = FAILED_LOGINS.get(key)
+    now = time.time()
+    if info and info.get("until", 0) > now:
+        return True, int(info["until"] - now)
+    return False, 0
+
+def add_fail(username):
+    key = _throttle_key(username)
+    now = time.time()
+    info = FAILED_LOGINS.get(key)
+    if not info or now - info["first"] > WINDOW_SEC:
+        FAILED_LOGINS[key] = {"count": 1, "first": now, "until": 0}
+    else:
+        info["count"] += 1
+        if info["count"] >= THRESHOLD:
+            info["until"] = now + LOCK_SEC
+
+def reset_fail(username):
+    FAILED_LOGINS.pop(_throttle_key(username), None)
+
+# ------------ Password policy ------------
+COMMON_BAD = {
+    "password","123456","123456789","qwerty","letmein","welcome","admin",
+    "iloveyou","monkey","abc123","111111","123123","qwertyuiop","000000"
+}
+KEY_ROWS = ["0123456789","abcdefghijklmnopqrstuvwxyz","qwertyuiop","asdfghjkl","zxcvbnm"]
+
+
+def looks_sequential(s: str) -> bool:
+    s2 = re.sub(r"[^a-z0-9๐-๙]", "", s.lower())
+    for row in KEY_ROWS:
+        for i in range(len(row)-3):
+            f = row[i:i+4]
+            r = f[::-1]
+            if f in s2 or r in s2:
+                return True
+    return False
+
+def validate_password(pw: str, username="", fullname="", phone="", birthdate=""):
+    MIN_LEN = 8
+    errors = []
+
+    # 1) ความยาว
+    if len(pw) < MIN_LEN:
+        errors.append(f"รหัสผ่านต้องยาวอย่างน้อย {MIN_LEN} ตัวอักษร")
+
+    # 2) ตรวจหมวดยูนิโค้ด
+    has_letter = any(ch.isalpha() for ch in pw)
+    has_lower  = any(ch.islower() for ch in pw)
+    has_upper  = any(ch.isupper() for ch in pw)
+    has_digit  = any(ch.isdigit() for ch in pw)
+    has_symbol = any(not ch.isalnum() and not ch.isspace() for ch in pw)
+
+    cats = set()
+    if has_letter: cats.add("letter")
+    if has_digit:  cats.add("digit")
+    if has_symbol: cats.add("symbol")
+    if has_lower and has_upper: cats.add("case_mix")
+
+    if len(cats) < 3:
+        errors.append("ต้องมีอย่างน้อย 3 หมวด: ตัวอักษร / ตัวเลข / อักขระพิเศษ / (ถ้าใช้อังกฤษให้มีพิมพ์เล็ก+พิมพ์ใหญ่)")
+
+    # ชดเชยกรณีรหัสสั้น (<12) ให้มีอักขระพิเศษอย่างน้อย 1
+    if len(pw) < 12 and not has_symbol:
+        errors.append("กรณียาวน้อยกว่า 12 ตัว ต้องมีอักขระพิเศษอย่างน้อย 1 ตัว")
+
+    # 3) หลีกเลี่ยงคำ/ลำดับยอดฮิต
+    if pw.lower() in COMMON_BAD or looks_sequential(pw):
+        errors.append("หลีกเลี่ยงรหัสผ่านยอดฮิต/ลำดับตัวอักษรหรือตัวเลข")
+
+    # 4) ไม่ควรซ้ำอักขระยาว ๆ
+    if re.search(r"(.)\1\1\1", pw):
+        errors.append("ไม่ควรมีอักขระซ้ำกัน 4 ตัวติดกัน")
+
+    # 5) หลีกเลี่ยงข้อมูลส่วนตัว
+    def _in(p):
+        return p and p.strip() and str(p).lower() in pw.lower()
+    if _in(username) or any(_in(x) for x in fullname.split()):
+        errors.append("ห้ามมีชื่อผู้ใช้หรือชื่อจริงผสมในรหัสผ่าน")
+    if phone:
+        digits_phone = re.sub(r"\D", "", phone)
+        if digits_phone and digits_phone in re.sub(r"\D","", pw):
+            errors.append("ห้ามมีเบอร์โทรศัพท์ในรหัสผ่าน")
+    if birthdate:
+        b = re.sub(r"\D", "", birthdate)
+        if b and b in re.sub(r"\D","", pw):
+            errors.append("ห้ามมีวันเดือนปีเกิดในรหัสผ่าน")
+
+    return errors
+
+# (ตัวเลือก) เปิดเช็ครหัสผ่านรั่ว HIBP เมื่อใช้ขั้นต่ำ 8 ตัว แนะนำเปิด
+ENABLE_PWNED_CHECK = True
+def pwned_count(pw: str) -> int:
+    sha1 = hashlib.sha1(pw.encode("utf-8")).hexdigest().upper()
+    prefix, suffix = sha1[:5], sha1[5:]
+    url = f"https://api.pwnedpasswords.com/range/{prefix}"
+    try:
+        r = requests.get(url, timeout=5)
+        if r.status_code != 200: 
+            return 0
+        for line in r.text.splitlines():
+            h, cnt = line.split(":")
+            if h == suffix:
+                return int(cnt)
+    except Exception:
+        return 0
+    return 0
+@app.route('/register', methods=['POST'])
+def register():
+    username  = request.form.get('new_username', '').strip()
+    password  = request.form.get('new_password', '').strip()
+    fullname  = request.form.get('fullname', '').strip()
+    phone     = request.form.get('phone', '').strip()
+    birthdate = request.form.get('birthdate', '').strip()
+    address   = request.form.get('address', '').strip()
+
+    if not username or not password:
+        return "กรุณากรอกชื่อผู้ใช้และรหัสผ่านให้ครบถ้วน", 400
+
+    users = load_users()
+    if username in users:
+        return "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว", 400
+
+    # ✅ ตรวจรหัสผ่านตามนโยบาย
+    errors = validate_password(password, username, fullname, phone, birthdate)
+    if ENABLE_PWNED_CHECK and pwned_count(password) > 0:
+        errors.append("รหัสผ่านนี้เคยปรากฏในฐานข้อมูลรั่วไหล ควรเปลี่ยนรหัสผ่านใหม่")
+
+    if errors:
+        return "ไม่ผ่านเงื่อนไขรหัสผ่าน: " + " | ".join(errors), 400
+
+    # ✅ เก็บเป็นแฮช ไม่เก็บ plain-text
+    pwd_hash = generate_password_hash(password)
+
+    users[username] = {
+        "password_hash": pwd_hash,
+        "role": "user",
+        "fullname": fullname,
+        "phone": phone,
+        "birthdate": birthdate,
+        "address": address
+    }
+    save_users(users)
+    return redirect(url_for('login', success=1))
+
+@app.route('/login', methods=['GET','POST'])
+def login():
+    if request.method == 'POST':
+        u = request.form['username'].strip()
+        p = request.form['password']
+
+        locked, sec_left = check_locked(u)
+        if locked:
+            return f"พยายามล็อกอินผิดหลายครั้ง กรุณารอ {sec_left} วินาที", 429
+
+        users = load_users()
+        user = users.get(u)
+        if not user:
+            add_fail(u)
+            return "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง", 401
+
+        ok = False
+        if 'password_hash' in user:
+            ok = check_password_hash(user['password_hash'], p)
+        elif 'password' in user:
+            # ผู้ใช้เก่าที่เคยเก็บ plain-text → ย้ายเป็น hash ทันทีหลังล็อกอินสำเร็จ
+            if p == user['password']:
+                ok = True
+                user['password_hash'] = generate_password_hash(p)
+                user.pop('password', None)
+                save_users(users)
+
+        if not ok:
+            add_fail(u)
+            return "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง", 401
+
+        reset_fail(u)
+        session['user'] = u
+        session['role'] = user.get('role', 'user')
+        return redirect(url_for('dashboard'))
+
+    return render_template('login.html')
+
+# -------------------- Auth ------------------------
+
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
 
 # ---------------------------------------
 # Helper Functions
@@ -281,38 +486,6 @@ def view_details(id):
     cow['img_rel'] = _normalize_rel(raw)
     return render_template("view.html", cow=cow, active_page="dashboard")
 
-# -------------------- Details ------------------------
-# @app.route("/details/<int:id>")
-# def view_details(id):
-#     if 'user' not in session:
-#         return redirect(url_for('login'))
-
-#     conn = get_db()
-#     row = conn.execute("SELECT * FROM cow_data WHERE id=?", (id,)).fetchone()
-#     conn.close()
-
-#     if not row:
-#         return "ไม่พบข้อมูล", 404
-
-#     cow = dict(row)
-
-#     raw = cow.get('visible_image_path') or cow.get('image_path') or ''
-#     rel = _normalize_rel(raw)
-
-#     def exists_under_static(relpath: str) -> bool:
-#         return bool(relpath) and os.path.exists(os.path.join('static', relpath))
-
-#     if not exists_under_static(rel):
-#         alt = rel.replace('uploads/', 'images/') if rel else ''
-#         if exists_under_static(alt):
-#             rel = alt
-#         else:
-#             guess = f"uploads/{os.path.basename(rel)}" if rel else ''
-#             if exists_under_static(guess):
-#                 rel = guess
-
-#     cow['img_rel'] = rel
-#     return render_template("view.html", cow=cow, active_page="dashboard")
 
 def load_users():
     if os.path.exists(USERS_FILE):
@@ -372,53 +545,6 @@ def filesize_filter(filename):
         return os.path.getsize(filename)
     return 0
 
-# -------------------- Auth ------------------------
-@app.route('/login', methods=['GET','POST'])
-def login():
-    if request.method == 'POST':
-        u = request.form['username'].strip()
-        p = request.form['password']
-        users = load_users()
-        if u in users and users[u]['password'] == p:
-            session['user'] = u
-            session['role'] = users[u]['role']
-            return redirect(url_for('dashboard'))
-        return "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"
-    return render_template('login.html')
-
-@app.route('/logout')
-def logout():
-    session.clear()
-    return redirect(url_for('login'))
-
-@app.route('/register', methods=['POST'])
-def register():
-    username = request.form.get('new_username', '').strip()
-    password = request.form.get('new_password', '').strip()
-    fullname = request.form.get('fullname', '').strip()
-    phone = request.form.get('phone', '').strip()
-    birthdate = request.form.get('birthdate', '').strip()
-    address = request.form.get('address', '').strip()
-
-    if not username or not password:
-        return "กรุณากรอกชื่อผู้ใช้และรหัสผ่านให้ครบถ้วน", 400
-
-    users = load_users()
-    if username in users:
-        return "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว", 400
-
-    # ✅ เก็บข้อมูลทั้งของเก่า + ของใหม่
-    users[username] = {
-        "password": password,
-        "role": "user",
-        "fullname": fullname,
-        "phone": phone,
-        "birthdate": birthdate,
-        "address": address
-    }
-
-    save_users(users)
-    return redirect(url_for('login', success=1))
 
 
 # -------------------- Add Cow ------------------------
@@ -656,21 +782,183 @@ def users_page():
         return redirect(url_for('login'))
     return render_template('users.html', users=load_users(), active_page='users')
 
-@app.route('/add_user', methods=['GET','POST'])
+FAILED_LOGINS = {}  # key -> {"count":int, "first":ts, "until":ts}
+THRESHOLD = 5        # พลาดเกิน 5 ครั้ง
+WINDOW_SEC = 600     # ภายใน 10 นาที
+LOCK_SEC = 300       # ล็อก 5 นาที
+
+def _throttle_key(username):
+    return f"{request.remote_addr}:{username}"
+
+def check_locked(username):
+    key = _throttle_key(username)
+    info = FAILED_LOGINS.get(key)
+    now = time.time()
+    if info and info.get("until", 0) > now:
+        return True, int(info["until"] - now)
+    return False, 0
+
+def add_fail(username):
+    key = _throttle_key(username)
+    now = time.time()
+    info = FAILED_LOGINS.get(key)
+    if not info or now - info["first"] > WINDOW_SEC:
+        FAILED_LOGINS[key] = {"count": 1, "first": now, "until": 0}
+    else:
+        info["count"] += 1
+        if info["count"] >= THRESHOLD:
+            info["until"] = now + LOCK_SEC
+
+def reset_fail(username):
+    FAILED_LOGINS.pop(_throttle_key(username), None)
+
+# ------------ Password policy ------------
+COMMON_BAD = {
+    "password","123456","123456789","qwerty","letmein","welcome","admin",
+    "iloveyou","monkey","abc123","111111","123123","qwertyuiop","000000"
+}
+KEY_ROWS = ["0123456789","abcdefghijklmnopqrstuvwxyz","qwertyuiop","asdfghjkl","zxcvbnm"]
+
+
+def looks_sequential(s: str) -> bool:
+    s2 = re.sub(r"[^a-z0-9๐-๙]", "", s.lower())
+    for row in KEY_ROWS:
+        for i in range(len(row)-3):
+            f = row[i:i+4]
+            r = f[::-1]
+            if f in s2 or r in s2:
+                return True
+    return False
+
+def validate_password(pw: str, username="", fullname="", phone="", birthdate=""):
+    MIN_LEN = 8
+    errors = []
+
+    # 1) ความยาว
+    if len(pw) < MIN_LEN:
+        errors.append(f"รหัสผ่านต้องยาวอย่างน้อย {MIN_LEN} ตัวอักษร")
+
+    # 2) ตรวจหมวดยูนิโค้ด
+    has_letter = any(ch.isalpha() for ch in pw)
+    has_lower  = any(ch.islower() for ch in pw)
+    has_upper  = any(ch.isupper() for ch in pw)
+    has_digit  = any(ch.isdigit() for ch in pw)
+    has_symbol = any(not ch.isalnum() and not ch.isspace() for ch in pw)
+
+    cats = set()
+    if has_letter: cats.add("letter")
+    if has_digit:  cats.add("digit")
+    if has_symbol: cats.add("symbol")
+    if has_lower and has_upper: cats.add("case_mix")
+
+    if len(cats) < 3:
+        errors.append("ต้องมีอย่างน้อย 3 หมวด: ตัวอักษร / ตัวเลข / อักขระพิเศษ / (ถ้าใช้อังกฤษให้มีพิมพ์เล็ก+พิมพ์ใหญ่)")
+
+    # ชดเชยกรณีรหัสสั้น (<12) ให้มีอักขระพิเศษอย่างน้อย 1
+    if len(pw) < 12 and not has_symbol:
+        errors.append("กรณียาวน้อยกว่า 12 ตัว ต้องมีอักขระพิเศษอย่างน้อย 1 ตัว")
+
+    # 3) หลีกเลี่ยงคำ/ลำดับยอดฮิต
+    if pw.lower() in COMMON_BAD or looks_sequential(pw):
+        errors.append("หลีกเลี่ยงรหัสผ่านยอดฮิต/ลำดับตัวอักษรหรือตัวเลข")
+
+    # 4) ไม่ควรซ้ำอักขระยาว ๆ
+    if re.search(r"(.)\1\1\1", pw):
+        errors.append("ไม่ควรมีอักขระซ้ำกัน 4 ตัวติดกัน")
+
+    # 5) หลีกเลี่ยงข้อมูลส่วนตัว
+    def _in(p):
+        return p and p.strip() and str(p).lower() in pw.lower()
+    if _in(username) or any(_in(x) for x in fullname.split()):
+        errors.append("ห้ามมีชื่อผู้ใช้หรือชื่อจริงผสมในรหัสผ่าน")
+    if phone:
+        digits_phone = re.sub(r"\D", "", phone)
+        if digits_phone and digits_phone in re.sub(r"\D","", pw):
+            errors.append("ห้ามมีเบอร์โทรศัพท์ในรหัสผ่าน")
+    if birthdate:
+        b = re.sub(r"\D", "", birthdate)
+        if b and b in re.sub(r"\D","", pw):
+            errors.append("ห้ามมีวันเดือนปีเกิดในรหัสผ่าน")
+
+    return errors
+
+# (ตัวเลือก) เปิดเช็ครหัสผ่านรั่ว HIBP เมื่อใช้ขั้นต่ำ 8 ตัว แนะนำเปิด
+ENABLE_PWNED_CHECK = True
+def pwned_count(pw: str) -> int:
+    sha1 = hashlib.sha1(pw.encode("utf-8")).hexdigest().upper()
+    prefix, suffix = sha1[:5], sha1[5:]
+    url = f"https://api.pwnedpasswords.com/range/{prefix}"
+    try:
+        r = requests.get(url, timeout=5)
+        if r.status_code != 200: 
+            return 0
+        for line in r.text.splitlines():
+            h, cnt = line.split(":")
+            if h == suffix:
+                return int(cnt)
+    except Exception:
+        return 0
+    return 0
+
+@app.route('/users/add', methods=['GET','POST'])
 def add_user():
+    # ให้เฉพาะ admin เพิ่มผู้ใช้
     if 'user' not in session or session.get('role') != 'admin':
-        return redirect(url_for('login'))
+        return "Forbidden", 403
+
     if request.method == 'POST':
-        u = request.form['username'].strip()
-        p = request.form['password']
-        r = request.form['role']
+        username  = (request.form.get('new_username') or "").strip()
+        password  = request.form.get('new_password') or ""
+        fullname  = (request.form.get('fullname') or "").strip()
+        phone     = (request.form.get('phone') or "").strip()
+        birthdate = (request.form.get('birthdate') or "").strip()
+        address   = (request.form.get('address') or "").strip()
+        role      = (request.form.get('role') or "user").strip()  # <-- เพิ่ม role
+
+        if not username or not password:
+            return "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", 400
+
         users = load_users()
-        if u in users:
-            return "ผู้ใช้นี้มีอยู่แล้ว"
-        users[u] = {'password': p, 'role': r}
+        if username in users:
+            return "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว", 400
+
+        # ตรวจ policy เหมือนสมัครสมาชิก
+        errors = validate_password(password, username=username, fullname=fullname,
+                                   phone=phone, birthdate=birthdate)
+        if ENABLE_PWNED_CHECK and pwned_count(password) > 0:
+            errors.append("รหัสผ่านนี้เคยปรากฏในฐานข้อมูลรั่วไหล ควรเปลี่ยนรหัสผ่านใหม่")
+
+        if errors:
+            return "ไม่ผ่านเงื่อนไขรหัสผ่าน: " + " | ".join(errors), 400
+
+        users[username] = {
+            "password_hash": generate_password_hash(password),
+            "role": role,
+            "fullname": fullname,
+            "phone": phone,
+            "birthdate": birthdate,
+            "address": address
+        }
         save_users(users)
-        return redirect(url_for('users_page'))
-    return render_template('add_user.html', active_page='users')
+        return redirect(url_for('add_user', success=1))
+
+    return render_template('add_user.html')
+
+# @app.route('/add_user', methods=['GET','POST'])
+# def add_user():
+#     if 'user' not in session or session.get('role') != 'admin':
+#         return redirect(url_for('login'))
+#     if request.method == 'POST':
+#         u = request.form['username'].strip()
+#         p = request.form['password']
+#         r = request.form['role']
+#         users = load_users()
+#         if u in users:
+#             return "ผู้ใช้นี้มีอยู่แล้ว"
+#         users[u] = {'password': p, 'role': r}
+#         save_users(users)
+#         return redirect(url_for('users_page'))
+#     return render_template('add_user.html', active_page='users')
 
 @app.route('/edit_user/<username>', methods=['GET','POST'])
 def edit_user(username):
@@ -760,12 +1048,12 @@ def upload():
     WHERE rfid_tag=? 
     ORDER BY id DESC
     LIMIT 1
-""", (
+    """, (
     temp_val, "สูง",
     rel_thermal, rel_visible,
     cow_name, gender, breed, birthdate, weight,
     rfid_tag
-))
+    ))
         conn.commit()
         conn.close()
 
